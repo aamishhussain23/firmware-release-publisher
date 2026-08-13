@@ -141,6 +141,12 @@ neither `curl` nor `procps`.
 
 ## 7. Proofs
 
+Everything below is reproducible with one command:
+
+```
+bash scripts/verify.sh          # expects: RESULT: 14 passed, 0 failed
+```
+
 Image: `docker build --platform linux/amd64 -t fw-release-task -f environment/Dockerfile environment/` → exit 0.
 
 **Proof A — empty environment scores 0.**
