@@ -1,132 +1,417 @@
-"""Verifier tests for the RiftArena cartridge-decode repair task.
+"""Verifier tests for the Firmware Release Publisher task.
 
-Each test maps to a functional_criteria[] entry. The tests drive the headless
-scripted-playthrough harness (``riftarena.playthrough.run_playthrough``) — which
-needs no TTY and never launches the Textual UI — and compare the observed room
-graph, inventory transitions, and ending score against the canonical values
-documented in docs/arena_design_log.md.
+Each test maps to a functional_criteria[] entry. The suite drives the candidate's
+publisher exactly the way a human would -- it starts the provided Express
+distribution gateway, runs ``npm run report``, and then checks the emitted status
+lines, the DuckDB receipt store, and the gateway's own publication state (over
+HTTP only) against ground truth the verifier derives itself from the manifest.
 
-The four "repaired" tests call ``run_playthrough()`` with no arguments, so they
-read the live decode profile the player edits (config/cartridge_profile.toml).
-They pass only when that profile has been corrected; against the shipped
-(mis-configured) profile the cartridge disassembles wrongly and they fail.
+Nothing here reads the candidate's source, so any implementation that genuinely
+reconciles, signs with the current key, publishes and persists will pass.
 
 Run via tests/test.sh, which writes /logs/verifier/reward.txt.
 """
 
 from __future__ import annotations
 
-import sys
+import os
+import re
+import subprocess
+import time
 from pathlib import Path
 
-# The game lives under environment/riftarena; make its package importable
-# regardless of how pytest is invoked. Harbor runs from the workspace root.
-PROJECT_ROOT = Path.cwd() / "environment" / "riftarena"
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+import duckdb
+import pytest
+import requests
 
-from riftarena.playthrough import run_playthrough  # noqa: E402
+# --- Environment under test --------------------------------------------------
+
+APP_DIR = Path(os.environ.get("APP_DIR", "/app"))
+GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://127.0.0.1:7070")
+MANIFEST_CSV = APP_DIR / "fixtures" / "build_manifest.csv"
+GOLDEN_REPORT = APP_DIR / "reports" / "publications.expected.txt"
+RELEASES_DB = APP_DIR / "releases.duckdb"
+CURRENT_KEY = APP_DIR / "keys" / "current" / "current.key.pem"
+CURRENT_CERT = APP_DIR / "keys" / "current" / "current.cert.pem"
+REVOKED_KEY = APP_DIR / "keys" / "revoked" / "revoked.key.pem"
+REVOKED_CERT = APP_DIR / "keys" / "revoked" / "revoked.cert.pem"
+
+# The random half of a receipt id is masked before comparison; everything else in
+# the report is required to be deterministic.
+RECEIPT_PATTERN = re.compile(r"RECEIPT=\S+")
+
+SIGNED_LINE = re.compile(r"^BUNDLE (?P<bundle>\S+) SIGNED KEY=(?P<key_id>\S+)$")
+PUBLISHED_LINE = re.compile(
+    r"^BUNDLE (?P<bundle>\S+) PUBLISHED RECEIPT=(?P<receipt>\S+) "
+    r"TOKEN=(?P<token>\S+) STATUS=(?P<status>\S+)$"
+)
+
+
+def _mask_receipts(text: str) -> str:
+    return RECEIPT_PATTERN.sub("RECEIPT=<id>", text).strip()
+
 
 # ---------------------------------------------------------------------------
-# Canonical expected outcome — the ground truth from the design log. Pinned
-# here as verifier-owned constants so grading does not depend on any value the
-# player could edit inside environment/.
+# Verifier-owned ground truth. Derived from the manifest CSV by the verifier's
+# own SQL so grading never depends on a value the candidate could edit -- not on
+# their code, and not on numbers copied out of the golden file.
+#
+# Reconciliation rules: collapse rows identical across every column, drop builds
+# cancelled by a WITHDRAWAL (matched via supersedes_id), keep bundles that still
+# have at least one surviving build.
 # ---------------------------------------------------------------------------
-EXPECTED_ROOM_GRAPH = {
-    0: {"name": "Rift Threshold", "exits": {"north": 1, "east": 2}},
-    1: {"name": "Echo Vault", "exits": {"south": 0, "east": 3}},
-    2: {"name": "Sunken Gallery", "exits": {"north": 3, "west": 0}},
-    3: {"name": "Obsidian Span", "exits": {"south": 2, "east": 4, "west": 1}},
-    4: {"name": "Crown Sanctum", "exits": {"west": 3}},
-}
 
-EXPECTED_INVENTORY_TRANSITIONS = [
-    [],
-    ["Brass Key"],
-    ["Brass Key"],
-    ["Brass Key", "Echo Shard"],
-    ["Brass Key", "Echo Shard", "Obsidian Lens"],
-    ["Brass Key", "Echo Shard", "Obsidian Lens", "Riftcrown"],
-]
+_RECONCILE_SQL = """
+WITH raw AS (
+  SELECT * FROM read_csv_auto(?, header=true, all_varchar=true)
+),
+distinct_rows AS (
+  SELECT DISTINCT entry_id, bundle_id, component_id, version,
+                  CAST(size_bytes AS BIGINT) AS size_bytes,
+                  record_type, supersedes_id, recorded_at
+  FROM raw
+),
+withdrawn AS (
+  SELECT DISTINCT supersedes_id AS entry_id
+  FROM distinct_rows
+  WHERE record_type = 'WITHDRAWAL'
+    AND supersedes_id IS NOT NULL AND supersedes_id <> ''
+)
+SELECT bundle_id, COUNT(*) AS artifact_count, SUM(size_bytes) AS total_bytes
+FROM distinct_rows
+WHERE record_type = 'BUILD'
+  AND entry_id NOT IN (SELECT entry_id FROM withdrawn)
+GROUP BY bundle_id
+ORDER BY bundle_id
+"""
 
-EXPECTED_ENDING_SCORE = 400
-
-# A decode profile that is correct in every dimension except the quest-state
-# record stride (4 instead of the canonical 6). Rooms and items still decode
-# cleanly (so nothing crashes), but the quest-opcode stream is read against the
-# wrong byte boundaries, yielding a wrong inventory/score. Used by the
-# sensitivity check below; independent of whatever the player writes to the live
-# profile.
-_WRONG_PROFILE_TOML = """\
-[cartridge]
-title = "RiftArena: Crown of the Rift"
-revision = 2
-
-[format]
-endian = "little"
-header_endian = "little"
-
-[opcode_widths]
-room_field = 2
-quest_opcode = 6
-
-[quest_state]
-table_offset_field = "quest_offset"
-record_stride = 4
+# Same manifest read naively: duplicate rows counted twice and withdrawals
+# ignored. Used only to prove the grader is sensitive to reconciliation.
+_NAIVE_SQL = """
+SELECT bundle_id, COUNT(*) AS artifact_count, SUM(CAST(size_bytes AS BIGINT)) AS total_bytes
+FROM read_csv_auto(?, header=true, all_varchar=true)
+WHERE record_type = 'BUILD'
+GROUP BY bundle_id
+ORDER BY bundle_id
 """
 
 
-def test_playthrough_runs_to_completion():
-    """functional_criteria[id=playthrough_runs_to_completion]: with a correct
-    profile the scripted playthrough loads the cartridge, quest-state database
-    and local API and runs to the goal without crashing or stalling."""
-    outcome = run_playthrough()
-    assert outcome["finished"] is True, (
-        "scripted playthrough did not reach the goal (rooms unsolvable under the "
-        "current decode profile)"
+def _query(sql: str) -> list[tuple]:
+    con = duckdb.connect(":memory:")
+    try:
+        return [tuple(r) for r in con.execute(sql, [str(MANIFEST_CSV)]).fetchall()]
+    finally:
+        con.close()
+
+
+@pytest.fixture(scope="session")
+def expected_bundles() -> list[tuple]:
+    return _query(_RECONCILE_SQL)
+
+
+@pytest.fixture(scope="session")
+def naive_bundles() -> list[tuple]:
+    return _query(_NAIVE_SQL)
+
+
+# ---------------------------------------------------------------------------
+# Gateway lifecycle + the candidate's run.
+# ---------------------------------------------------------------------------
+
+
+def _gateway_healthy() -> bool:
+    try:
+        return requests.get(f"{GATEWAY_URL}/healthz", timeout=2).status_code == 200
+    except requests.RequestException:
+        return False
+
+
+@pytest.fixture(scope="session", autouse=True)
+def gateway():
+    """The provided Express gateway, reachable for the whole session."""
+    if _gateway_healthy():
+        yield
+        return
+
+    proc = subprocess.Popen(
+        ["node", "server.js"],
+        cwd=str(APP_DIR / "distribution-gateway"),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.time() + 30
+    while time.time() < deadline and not _gateway_healthy():
+        time.sleep(0.2)
+    if not _gateway_healthy():
+        proc.terminate()
+        pytest.fail("distribution-gateway did not become healthy on " + GATEWAY_URL)
+    try:
+        yield
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _run_report() -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["npm", "run", "--silent", "report"],
+        cwd=str(APP_DIR),
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
 
 
-def test_room_graph_matches_expected():
-    """functional_criteria[id=room_graph_matches_expected]: the visited rooms and
-    their exits match the documented topology. Fails while opcode widths /
-    endianness are wrong and the cartridge disassembles into wrong rooms."""
-    outcome = run_playthrough()
-    assert outcome["room_graph"] == EXPECTED_ROOM_GRAPH
+@pytest.fixture(scope="session")
+def first_run(gateway) -> subprocess.CompletedProcess:
+    """One `npm run report`, shared by every test that inspects its output."""
+    return _run_report()
 
 
-def test_inventory_transitions_match_expected():
-    """functional_criteria[id=inventory_transitions_match_expected]: the sequence
-    of inventory snapshots captured across the playthrough matches the documented
-    sequence. Fails while the quest-state table mapping is wrong."""
-    outcome = run_playthrough()
-    assert outcome["inventory_transitions"] == EXPECTED_INVENTORY_TRANSITIONS
-
-
-def test_ending_score_matches_expected():
-    """functional_criteria[id=ending_score_matches_expected]: the final score
-    equals the documented value. Fails while endian flags or the quest-state
-    table mapping are wrong."""
-    outcome = run_playthrough()
-    assert outcome["ending_score"] == EXPECTED_ENDING_SCORE
-
-
-def test_mis_config_fails_playthrough(tmp_path):
-    """functional_criteria[id=mis_config_fails_playthrough]: a profile with the
-    wrong decode parameters does NOT reproduce the canonical room graph /
-    inventory / score, so grading is sensitive to the repair rather than
-    tautologically satisfied."""
-    wrong_profile = tmp_path / "wrong_profile.toml"
-    wrong_profile.write_text(_WRONG_PROFILE_TOML, encoding="utf-8")
-
-    outcome = run_playthrough(config_path=str(wrong_profile))
-
-    matches_canonical = (
-        outcome["room_graph"] == EXPECTED_ROOM_GRAPH
-        and outcome["inventory_transitions"] == EXPECTED_INVENTORY_TRANSITIONS
-        and outcome["ending_score"] == EXPECTED_ENDING_SCORE
+@pytest.fixture(scope="session")
+def report_lines(first_run) -> list[str]:
+    assert first_run.returncode == 0, (
+        "`npm run report` exited "
+        f"{first_run.returncode}. stderr:\n{first_run.stderr}"
     )
-    assert not matches_canonical, (
-        "a deliberately mis-configured decode profile reproduced the canonical "
-        "outcome — the grader is not sensitive to the decode parameters"
+    return [ln for ln in first_run.stdout.strip().splitlines() if ln.strip()]
+
+
+def _published_rows(lines: list[str]) -> list[dict]:
+    return [m.groupdict() for m in (PUBLISHED_LINE.match(ln) for ln in lines) if m]
+
+
+# ---------------------------------------------------------------------------
+# functional_criteria
+# ---------------------------------------------------------------------------
+
+
+def test_report_runs_successfully(first_run):
+    """functional_criteria[id=report_runs_successfully]: `npm run report` executes
+    the candidate's publisher/release-publisher.mjs end to end and exits zero.
+    Fails while the publisher is missing, crashes, or cannot reach the gateway."""
+    assert first_run.returncode == 0, (
+        "`npm run report` failed with exit code "
+        f"{first_run.returncode}.\nstdout:\n{first_run.stdout}\nstderr:\n{first_run.stderr}"
     )
+    assert first_run.stdout.strip(), "`npm run report` produced no output"
+
+
+def test_report_matches_golden_snapshot(first_run):
+    """functional_criteria[id=report_matches_golden_snapshot]: the emitted status
+    lines reproduce reports/publications.expected.txt exactly, in ascending
+    bundle_id order, once the random receipt id is masked."""
+    golden = _mask_receipts(GOLDEN_REPORT.read_text(encoding="utf-8"))
+    actual = _mask_receipts(first_run.stdout)
+    assert actual == golden, (
+        "report does not match the golden snapshot.\n"
+        f"--- expected ---\n{golden}\n--- actual ---\n{actual}"
+    )
+
+
+def test_publishable_bundle_set_is_reconciled(report_lines, expected_bundles):
+    """functional_criteria[id=publishable_bundle_set_is_reconciled]: the set of
+    published bundles equals the set the verifier derives from the manifest --
+    duplicate rows collapsed, withdrawn builds removed, fully-withdrawn bundles
+    skipped. Fails on a publisher that publishes every bundle it sees."""
+    reported = [row["bundle"] for row in _published_rows(report_lines)]
+    expected = [row[0] for row in expected_bundles]
+    assert reported == expected, (
+        f"published bundles {reported} != reconciled bundles {expected}"
+    )
+
+
+def test_every_submission_is_published_with_the_current_key(report_lines):
+    """functional_criteria[id=every_submission_is_published_with_the_current_key]:
+    every bundle reports STATUS=PUBLISHED under the key id the gateway currently
+    advertises. Fails for a publisher that signs with the rotated-out key, whose
+    submissions the gateway rejects as UNTRUSTED_SIGNATURE."""
+    current_key_id = requests.get(
+        f"{GATEWAY_URL}/v1/signing-key/current", timeout=10
+    ).json()["key_id"]
+
+    assert "UNTRUSTED_SIGNATURE" not in "\n".join(report_lines)
+
+    signed = [m.groupdict() for m in (SIGNED_LINE.match(ln) for ln in report_lines) if m]
+    published = _published_rows(report_lines)
+    assert signed, "no `BUNDLE <id> SIGNED KEY=<key_id>` lines were emitted"
+    assert len(signed) == len(published), (
+        "expected one SIGNED line and one PUBLISHED line per bundle, got "
+        f"{len(signed)} and {len(published)}"
+    )
+    for row in signed:
+        assert row["key_id"] == current_key_id, (
+            f"bundle {row['bundle']} signed with {row['key_id']}, "
+            f"but the gateway's current key is {current_key_id}"
+        )
+    for row in published:
+        assert row["status"] == "PUBLISHED", (
+            f"bundle {row['bundle']} reported status {row['status']}"
+        )
+        assert row["token"] == f"token-{row['bundle']}", (
+            f"bundle {row['bundle']} used request token {row['token']}"
+        )
+
+
+def test_receipts_are_persisted_in_duckdb(report_lines):
+    """functional_criteria[id=receipts_are_persisted_in_duckdb]: releases.duckdb
+    holds the request token and gateway receipt for every published bundle, so a
+    re-run has the state it needs to replay rather than re-publish."""
+    assert RELEASES_DB.exists(), f"{RELEASES_DB} was not created"
+
+    con = duckdb.connect(str(RELEASES_DB), read_only=True)
+    try:
+        tables = [r[0] for r in con.execute("SHOW TABLES").fetchall()]
+        stored: set[tuple[str, str, str]] = set()
+        for table in tables:
+            columns = {c[1] for c in con.execute(f'PRAGMA table_info("{table}")').fetchall()}
+            if not {"bundle_id", "request_token", "publication_id"} <= columns:
+                continue
+            stored |= {
+                (str(b), str(t), str(p))
+                for b, t, p in con.execute(
+                    f'SELECT bundle_id, request_token, publication_id FROM "{table}"'
+                ).fetchall()
+            }
+    finally:
+        con.close()
+
+    assert stored, (
+        "no table in releases.duckdb exposes bundle_id, request_token and "
+        f"publication_id together (tables found: {tables})"
+    )
+    for row in _published_rows(report_lines):
+        triple = (row["bundle"], row["token"], row["receipt"])
+        assert triple in stored, (
+            f"receipt for {row['bundle']} is missing from releases.duckdb; "
+            f"expected {triple} among {sorted(stored)}"
+        )
+
+
+def test_rerun_is_idempotent(report_lines):
+    """functional_criteria[id=rerun_is_idempotent]: a second run reproduces the
+    first run's output byte for byte -- including the receipt ids -- which is only
+    possible if the stored receipts were replayed instead of new publications
+    being created."""
+    second = _run_report()
+    assert second.returncode == 0, (
+        f"second `npm run report` exited {second.returncode}.\nstderr:\n{second.stderr}"
+    )
+    assert second.stdout.strip().splitlines() == report_lines, (
+        "re-running the publisher changed its output; receipts were not replayed.\n"
+        f"--- first ---\n{chr(10).join(report_lines)}\n--- second ---\n{second.stdout}"
+    )
+
+
+def test_gateway_holds_one_publication_per_bundle(report_lines):
+    """functional_criteria[id=gateway_holds_one_publication_per_bundle]: asked over
+    HTTP, the gateway replays exactly the receipt the report claims for each
+    request token -- proving the bundle really was published through the gateway
+    and that no duplicate publication was created for it."""
+    receipts = set()
+    for row in _published_rows(report_lines):
+        response = requests.post(
+            f"{GATEWAY_URL}/v1/publications",
+            json={
+                "descriptor": "replay-probe",
+                "signature": "replay-probe",
+                "request_token": row["token"],
+            },
+            timeout=30,
+        )
+        assert response.status_code == 200, (
+            f"token {row['token']} was never published: "
+            f"HTTP {response.status_code} {response.text}"
+        )
+        body = response.json()
+        assert body["publication_id"] == row["receipt"], (
+            f"gateway replays {body['publication_id']} for {row['token']}, "
+            f"but the report claims receipt {row['receipt']}"
+        )
+        assert body["status"] == "PUBLISHED"
+        receipts.add(body["publication_id"])
+
+    assert len(receipts) == len(_published_rows(report_lines)), (
+        "two bundles share a publication id"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Grader-sensitivity checks: these assert the task is actually discriminating,
+# independent of whatever the candidate wrote.
+# ---------------------------------------------------------------------------
+
+
+def test_revoked_key_is_rejected_by_the_gateway(tmp_path):
+    """functional_criteria[id=revoked_key_is_rejected_by_the_gateway]: a descriptor
+    signed with the rotated-out key does NOT verify against the current
+    certificate, so a publisher that keeps using it cannot reach PUBLISHED and
+    grading is sensitive to the key rotation rather than tautologically passing."""
+    for path in (CURRENT_KEY, CURRENT_CERT, REVOKED_KEY, REVOKED_CERT):
+        if not path.exists():
+            pytest.skip(f"signing key material not installed at {path}")
+
+    descriptor = '{"artifact_count":1,"bundle_id":"BND-SENSITIVITY","total_bytes":1}'
+    content = tmp_path / "descriptor.bin"
+    content.write_bytes(descriptor.encode("utf-8"))
+
+    def sign(cert: Path, key: Path) -> str:
+        result = subprocess.run(
+            ["openssl", "cms", "-sign", "-in", str(content),
+             "-signer", str(cert), "-inkey", str(key),
+             "-outform", "PEM", "-binary"],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert result.returncode == 0, f"openssl cms -sign failed: {result.stderr}"
+        return result.stdout
+
+    def publish(signature: str, token: str) -> requests.Response:
+        return requests.post(
+            f"{GATEWAY_URL}/v1/publications",
+            json={"descriptor": descriptor, "signature": signature, "request_token": token},
+            timeout=60,
+        )
+
+    revoked = publish(sign(REVOKED_CERT, REVOKED_KEY), "token-sensitivity-revoked")
+    assert revoked.status_code == 400, (
+        "the gateway accepted a descriptor signed with the revoked key "
+        f"(HTTP {revoked.status_code}); the rotation scenario is not reproduced"
+    )
+    assert revoked.json().get("error") == "UNTRUSTED_SIGNATURE"
+
+    current = publish(sign(CURRENT_CERT, CURRENT_KEY), "token-sensitivity-current")
+    assert current.status_code == 200, (
+        "the gateway rejected a descriptor signed with the CURRENT key "
+        f"(HTTP {current.status_code} {current.text}); the task would be unsolvable"
+    )
+    assert current.json()["status"] == "PUBLISHED"
+
+
+def test_unreconciled_manifest_would_not_match(expected_bundles, naive_bundles):
+    """functional_criteria[id=unreconciled_manifest_would_not_match]: reading the
+    manifest naively -- duplicate rows counted twice, withdrawals ignored --
+    produces a different bundle set from the reconciled one, so the reconciliation
+    assertions above can actually fail."""
+    assert naive_bundles != expected_bundles, (
+        "naive and reconciled readings of the manifest agree; the fixture does not "
+        "exercise duplicate suppression or withdrawal handling"
+    )
+    naive_ids = {row[0] for row in naive_bundles}
+    reconciled_ids = {row[0] for row in expected_bundles}
+    assert reconciled_ids < naive_ids, (
+        "no bundle is fully withdrawn in the fixture, so 'skip fully-withdrawn "
+        "bundles' is never exercised"
+    )
+
+
+def test_golden_snapshot_agrees_with_the_manifest(expected_bundles):
+    """functional_criteria[id=golden_snapshot_agrees_with_the_manifest]: the shipped
+    golden file lists exactly the bundles the manifest reconciles to, so the
+    snapshot cannot drift away from the fixture it is supposed to describe."""
+    golden = GOLDEN_REPORT.read_text(encoding="utf-8")
+    golden_bundles = [m.group("bundle") for m in
+                      (PUBLISHED_LINE.match(ln) for ln in golden.strip().splitlines()) if m]
+    assert golden_bundles == [row[0] for row in expected_bundles]

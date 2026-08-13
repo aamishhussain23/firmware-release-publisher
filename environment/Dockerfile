@@ -11,6 +11,8 @@ FROM node:20-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e16
 #                      compile its native addon if no prebuilt binary covers the
 #                      platform.
 #   - python3-pip:     to install the Python verifier toolchain at build time.
+#   - python-is-python3: tests/test.sh invokes `python -m pytest`; Debian slim
+#                      ships only python3, so the unsuffixed name must exist.
 #   - tmux, asciinema: agent runtime-recording requirements.
 # allow_internet=false at task runtime: everything is installed here at BUILD time.
 # hadolint ignore=DL3008
@@ -20,6 +22,7 @@ RUN apt-get update \
         build-essential \
         ca-certificates \
         openssl \
+        python-is-python3 \
         python3 \
         python3-pip \
         tmux \
@@ -73,6 +76,12 @@ COPY distribution-gateway/ /app/distribution-gateway/
 # Task fixtures.
 COPY fixtures/build_manifest.csv /app/fixtures/build_manifest.csv
 COPY reports/publications.expected.txt /app/reports/publications.expected.txt
+
+# The publisher the candidate must implement lives here. The directory ships
+# EMPTY on purpose: `npm run report` resolves publisher/release-publisher.mjs,
+# and with nothing written yet the run fails, which is exactly the reward-0
+# baseline the verifier asserts against.
+RUN mkdir -p /app/publisher
 
 # The verifier launches the gateway in the background and drives it over
 # localhost; there is no CMD that starts it. A default interactive shell suffices.
