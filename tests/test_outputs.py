@@ -415,3 +415,30 @@ def test_golden_snapshot_agrees_with_the_manifest(expected_bundles):
     golden_bundles = [m.group("bundle") for m in
                       (PUBLISHED_LINE.match(ln) for ln in golden.strip().splitlines()) if m]
     assert golden_bundles == [row[0] for row in expected_bundles]
+
+
+@pytest.mark.skip(
+    reason="deferred by design: the per-bundle totals inside the signed descriptor "
+           "are not observable through the surface the candidate is graded on"
+)
+def test_descriptor_totals_match_reconciliation(expected_bundles):
+    """functional_criteria[id=descriptor_totals_match_reconciliation] (DEFERRED):
+    each signed descriptor should carry the reconciled `artifact_count` and
+    `total_bytes` for its bundle.
+
+    Not graded, deliberately. The descriptor is only ever seen by the gateway, and
+    the gateway keeps it in its private ledger, which the candidate is forbidden to
+    read and which is not exposed over HTTP -- so the verifier cannot observe it
+    either without breaking the same boundary. Reading it back out of
+    releases.duckdb is not an option either: the instruction pins what must be
+    persisted (bundle_id, request_token, publication_id, status) and deliberately
+    leaves the table's shape to the candidate, so there is no schema to query.
+
+    `instruction.md` still pins the rule -- artifact_count is the number of
+    surviving builds and total_bytes their summed size_bytes -- so nobody has to
+    guess; only bundle membership is binding for the reward. The expected values
+    are recorded here so the intent survives if the gateway ever exposes the
+    stored descriptor.
+    """
+    expected = {row[0]: (row[1], row[2]) for row in expected_bundles}
+    raise AssertionError(f"not gradable through the current surface; expected {expected}")

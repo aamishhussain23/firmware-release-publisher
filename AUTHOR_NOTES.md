@@ -102,6 +102,19 @@ Sensitivity — these prove the task discriminates, independent of the candidate
 10. `test_golden_snapshot_agrees_with_the_manifest` — the golden cannot drift from the
     fixture.
 
+Deferred, and shipped as an explicit `@pytest.mark.skip`:
+
+11. `test_descriptor_totals_match_reconciliation` — the `artifact_count` /
+    `total_bytes` carried inside each signed descriptor. `instruction.md` pins the
+    rule so no candidate has to guess it, but it is not graded: the descriptor is
+    only ever seen by the gateway, which keeps it in the private ledger the
+    candidate is forbidden to read and which is not exposed over HTTP, so the
+    verifier cannot observe it without breaking the same boundary. Nor can it be
+    read back from `releases.duckdb` — the instruction fixes what must be persisted
+    and leaves the table shape free, so there is no schema to query. The test
+    carries the expected values so the intent survives. This is the "deferred
+    sub-aspect" the scaffold's `_skeleton.md` and `_originality_note.md` describe.
+
 Tests 8–10 pass even on an empty environment; that is intentional. They check the
 environment, not the candidate, and the reward stays 0 because 1–7 fail.
 
@@ -197,6 +210,9 @@ exited 127 before running a single test, so no submission could ever have scored
 - The gateway's ledger is durable under `distribution-gateway/data/`, so the verifier
   restarting the gateway after `publish.sh` does not lose publication state — the
   idempotency and replay assertions still hold.
+- `_originality_note.md` was corrected: it still claimed "no reference solution
+  is included, `solution/publish.sh` is a stub that exits 0", which was true of the
+  scaffold but not of this submission.
 - Expected candidate difficulty: moderate. The reconciliation and the HTTP loop are
   routine; the two things that actually cost time are noticing the key rotation and
   getting descriptor canonicalization byte-exact between signing and submission.

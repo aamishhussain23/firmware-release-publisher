@@ -49,7 +49,7 @@ treasury / settlement-payout domain).
 | Verifier entry + reward | `tests/test.sh` → `/logs/verifier/reward.txt` (binary 0/1) |
 | Verifier assertions | `tests/test_outputs.py` (pytest) |
 | Service self-tests | `distribution-gateway/tests/publications.test.js` (node --test) |
-| Solution entry point (stub only) | `solution/publish.sh` (no real solution inside) |
+| Solution entry point | `solution/publish.sh` (reference implementation, authored for this submission) |
 
 ## Difficulty devices carried over (described abstractly)
 
@@ -83,6 +83,9 @@ treasury / settlement-payout domain).
   step count and shape, the difficulty devices above, and the verification style
   (background service + pytest + golden diff + independent recomputation + binary
   reward).
-- **Not included:** no reference solution. `solution/publish.sh` is a stub that
-  exits 0, matching the source's stub; the real solution is handled separately by
-  the human grader.
+- **Reference solution:** authored for this submission and living only in
+  `solution/publish.sh`, which installs `publisher/release-publisher.mjs` at run
+  time. It is *not* shipped inside `environment/` — that directory ships an empty
+  `publisher/` so the reward-0 baseline is real. (An earlier draft of this note
+  said no reference solution was included; that was true of the scaffold, not of
+  this submission.)
