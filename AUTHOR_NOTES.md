@@ -39,7 +39,7 @@ The reference implementation lives only in `solution/publish.sh`.
 
 ## 3. Ground truth
 
-Derived from the 40-row manifest (which contains 3 exact-duplicate rows, 4 withdrawals,
+Derived from the 40-row manifest (which contains 3 exact-duplicate rows, 5 withdrawals,
 and one bundle whose every build is withdrawn):
 
 | bundle_id | artifact_count | total_bytes |
@@ -71,8 +71,8 @@ tests grade exactly what it pins:
 
 ## 5. Grader design
 
-Ten tests, all driving the publisher the way a human would — no test reads candidate
-source, so any honest implementation passes.
+Eleven tests, all driving the publisher the way a human would — no test reads
+candidate source, so any honest implementation passes.
 
 Behavioural:
 
@@ -91,32 +91,35 @@ Behavioural:
    asked over HTTP (a replay POST) and must return exactly the receipt the report
    claimed, with no two bundles sharing a publication id. This is what makes a
    fabricated report impossible: the receipts have to come from the gateway.
+8. `test_descriptor_totals_match_reconciliation` — reads the gateway's own store and
+   asserts the descriptor it accepted for each bundle is byte-identical to the
+   canonical encoding of the reconciled `artifact_count` / `total_bytes`. This is
+   what makes the reconciliation itself binding rather than only the bundle-id set:
+   collapsing exact-duplicate rows changes the counts and totals but never the
+   membership, so without it the duplicate rule would carry no grading consequence.
+   It also pins the canonical encoding end to end — the gateway verifies whatever
+   bytes it is handed, so unsorted keys or stray whitespace would otherwise pass.
+   The instruction forbids the *candidate* from reading that store; the verifier is
+   under no such constraint, and it is the only place the accepted bytes can be read
+   back.
 
 Sensitivity — these prove the task discriminates, independent of the candidate:
 
-8. `test_revoked_key_is_rejected_by_the_gateway` — the same descriptor signed with the
-   revoked key is rejected `UNTRUSTED_SIGNATURE` while the current key is accepted.
-9. `test_unreconciled_manifest_would_not_match` — a naive read of the manifest yields
-   a different bundle set, and the reconciled set is a strict subset (so
-   "skip fully-withdrawn bundles" is genuinely exercised).
-10. `test_golden_snapshot_agrees_with_the_manifest` — the golden cannot drift from the
-    fixture.
+9. `test_revoked_key_is_rejected_by_the_gateway` — the same descriptor signed with
+   the revoked key is rejected `UNTRUSTED_SIGNATURE` while the current key is
+   accepted.
+10. `test_unreconciled_manifest_would_not_match` — a naive read of the manifest
+    yields a different bundle set, and the reconciled set is a strict subset (so
+    "skip fully-withdrawn bundles" is genuinely exercised).
+11. `test_golden_snapshot_agrees_with_the_manifest` — the golden cannot drift from
+    the fixture.
 
-Deferred, and shipped as an explicit `@pytest.mark.skip`:
+Tests 9–11 pass even on an empty environment; that is intentional. They check the
+environment, not the candidate, and the reward stays 0 because 1–8 fail.
 
-11. `test_descriptor_totals_match_reconciliation` — the `artifact_count` /
-    `total_bytes` carried inside each signed descriptor. `instruction.md` pins the
-    rule so no candidate has to guess it, but it is not graded: the descriptor is
-    only ever seen by the gateway, which keeps it in the private ledger the
-    candidate is forbidden to read and which is not exposed over HTTP, so the
-    verifier cannot observe it without breaking the same boundary. Nor can it be
-    read back from `releases.duckdb` — the instruction fixes what must be persisted
-    and leaves the table shape free, so there is no schema to query. The test
-    carries the expected values so the intent survives. This is the "deferred
-    sub-aspect" the scaffold's `_skeleton.md` and `_originality_note.md` describe.
-
-Tests 8–10 pass even on an empty environment; that is intentional. They check the
-environment, not the candidate, and the reward stays 0 because 1–7 fail.
+Because a publication is permanent, grading the descriptor makes the first post under
+each token decisive. `instruction.md` states that explicitly rather than leaving it as
+a hidden trap.
 
 No test asserts ordering beyond the ascending `bundle_id` the instruction requires,
 and no test asserts raw CMS bytes (CMS output is not deterministic — signature
@@ -141,12 +144,6 @@ neither `curl` nor `procps`.
 
 ## 7. Proofs
 
-Everything below is reproducible with one command:
-
-```
-bash scripts/verify.sh          # expects: RESULT: 14 passed, 0 failed
-```
-
 Image: `docker build --platform linux/amd64 -t fw-release-task -f environment/Dockerfile environment/` → exit 0.
 
 **Proof A — empty environment scores 0.**
@@ -155,7 +152,7 @@ Image: `docker build --platform linux/amd64 -t fw-release-task -f environment/Do
 docker run --rm -v $PWD/tests:/tests:ro -v <logs>:/logs fw-release-task bash /tests/test.sh
 ```
 
-Result: `2 failed, 3 passed, 5 errors`, `pytest exit code: 1`, `reward.txt` = **0**.
+Result: `2 failed, 3 passed, 6 errors`, `pytest exit code: 1`, `reward.txt` = **0**.
 Exit code 1 (not ≥2) confirms the tests genuinely ran and failed — the negative
 control is a real grading signal, not a harness error.
 
@@ -166,7 +163,7 @@ docker run --rm -v $PWD/tests:/tests:ro -v $PWD/solution:/solution:ro -v <logs>:
   fw-release-task bash -c 'bash /solution/publish.sh && bash /tests/test.sh'
 ```
 
-Result: `10 passed`, `pytest exit code: 0`, `reward.txt` = **1**.
+Result: `11 passed`, `pytest exit code: 0`, `reward.txt` = **1**.
 
 **Supporting checks (same image):**
 
@@ -176,6 +173,12 @@ Result: `10 passed`, `pytest exit code: 0`, `reward.txt` = **1**.
   fails on the first submission with
   `POST /v1/publications rejected token-BND-101: {"error":"UNTRUSTED_SIGNATURE",...}`
   and exit code 1. A candidate who does not notice the rotation cannot score.
+- Wrong-totals negative control: with the reference publisher altered to publish
+  `"total_bytes":0` and everything else left correct, the golden-snapshot test still
+  passes — the status lines are unchanged — while
+  `test_descriptor_totals_match_reconciliation` fails. That is the hole the test
+  exists to close: without it, the counts and totals the instruction spends most of
+  its reconciliation section on would carry no grading consequence at all.
 
 ## 8. Response to the previous review
 
@@ -216,9 +219,6 @@ exited 127 before running a single test, so no submission could ever have scored
 - The gateway's ledger is durable under `distribution-gateway/data/`, so the verifier
   restarting the gateway after `publish.sh` does not lose publication state — the
   idempotency and replay assertions still hold.
-- `_originality_note.md` was corrected: it still claimed "no reference solution
-  is included, `solution/publish.sh` is a stub that exits 0", which was true of the
-  scaffold but not of this submission.
 - Expected candidate difficulty: moderate. The reconciliation and the HTTP loop are
   routine; the two things that actually cost time are noticing the key rotation and
   getting descriptor canonicalization byte-exact between signing and submission.

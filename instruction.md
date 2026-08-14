@@ -124,6 +124,12 @@ If the signature does not verify against the current certificate it returns
 `{ "error": "UNTRUSTED_SIGNATURE" }` and records nothing. Re-posting a token that was
 already published replays the original receipt without creating a second publication.
 
+A publication is permanent. Whatever descriptor you first publish under
+`token-<bundle_id>` is what the gateway keeps for that bundle forever — a later post
+with the same token replays the original receipt and does **not** correct the stored
+descriptor. Get the descriptor right before you publish it; if you want to experiment,
+do it against descriptors and tokens you do not intend to submit.
+
 ## 4. Persist receipts and stay idempotent
 
 Store each bundle's `request_token`, its `publication_id` and its status in

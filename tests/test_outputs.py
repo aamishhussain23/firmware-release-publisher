@@ -14,6 +14,7 @@ Run via tests/test.sh, which writes /logs/verifier/reward.txt.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -31,6 +32,12 @@ GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://127.0.0.1:7070")
 MANIFEST_CSV = APP_DIR / "fixtures" / "build_manifest.csv"
 GOLDEN_REPORT = APP_DIR / "reports" / "publications.expected.txt"
 RELEASES_DB = APP_DIR / "releases.duckdb"
+# The gateway's own store. The instruction forbids the CANDIDATE from touching it;
+# the verifier is under no such constraint, and it is the only place the exact
+# descriptor bytes the gateway accepted can be read back.
+GATEWAY_LEDGER = Path(
+    os.environ.get("GATEWAY_DATA_DIR", str(APP_DIR / "distribution-gateway" / "data"))
+) / "gateway.json"
 CURRENT_KEY = APP_DIR / "keys" / "current" / "current.key.pem"
 CURRENT_CERT = APP_DIR / "keys" / "current" / "current.cert.pem"
 REVOKED_KEY = APP_DIR / "keys" / "revoked" / "revoked.key.pem"
@@ -417,28 +424,48 @@ def test_golden_snapshot_agrees_with_the_manifest(expected_bundles):
     assert golden_bundles == [row[0] for row in expected_bundles]
 
 
-@pytest.mark.skip(
-    reason="deferred by design: the per-bundle totals inside the signed descriptor "
-           "are not observable through the surface the candidate is graded on"
-)
-def test_descriptor_totals_match_reconciliation(expected_bundles):
-    """functional_criteria[id=descriptor_totals_match_reconciliation] (DEFERRED):
-    each signed descriptor should carry the reconciled `artifact_count` and
-    `total_bytes` for its bundle.
+def _canonical_descriptor(bundle_id: str, artifact_count: int, total_bytes: int) -> str:
+    """The canonical form instruction.md pins: UTF-8 JSON, keys sorted
+    lexicographically (artifact_count, bundle_id, total_bytes), no whitespace."""
+    return (
+        '{"artifact_count":%d,"bundle_id":"%s","total_bytes":%d}'
+        % (int(artifact_count), bundle_id, int(total_bytes))
+    )
 
-    Not graded, deliberately. The descriptor is only ever seen by the gateway, and
-    the gateway keeps it in its private ledger, which the candidate is forbidden to
-    read and which is not exposed over HTTP -- so the verifier cannot observe it
-    either without breaking the same boundary. Reading it back out of
-    releases.duckdb is not an option either: the instruction pins what must be
-    persisted (bundle_id, request_token, publication_id, status) and deliberately
-    leaves the table's shape to the candidate, so there is no schema to query.
 
-    `instruction.md` still pins the rule -- artifact_count is the number of
-    surviving builds and total_bytes their summed size_bytes -- so nobody has to
-    guess; only bundle membership is binding for the reward. The expected values
-    are recorded here so the intent survives if the gateway ever exposes the
-    stored descriptor.
-    """
+def test_descriptor_totals_match_reconciliation(report_lines, expected_bundles):
+    """functional_criteria[id=descriptor_totals_match_reconciliation]: the descriptor
+    the gateway actually accepted for each bundle carries the reconciled
+    `artifact_count` and `total_bytes`, in the canonical encoding.
+
+    This is what makes the reconciliation itself binding rather than only the set of
+    bundle ids: collapsing exact-duplicate rows changes the counts and totals but
+    never the membership, so without this the duplicate rule would have no grading
+    consequence at all. It also pins the canonical encoding end to end -- the
+    gateway verifies whatever bytes it is handed, so unsorted keys or stray
+    whitespace would otherwise sail through."""
+    assert GATEWAY_LEDGER.exists(), (
+        f"the gateway never wrote {GATEWAY_LEDGER}, so nothing was published"
+    )
+    state = json.loads(GATEWAY_LEDGER.read_text(encoding="utf-8"))
+    stored = {
+        row.get("request_token"): row.get("descriptor")
+        for row in state.get("publications", {}).values()
+    }
+
     expected = {row[0]: (row[1], row[2]) for row in expected_bundles}
-    raise AssertionError(f"not gradable through the current surface; expected {expected}")
+    published = _published_rows(report_lines)
+    assert published, "no bundles were published"
+
+    for row in published:
+        bundle, token = row["bundle"], row["token"]
+        assert bundle in expected, f"{bundle} is not a publishable bundle"
+        want = _canonical_descriptor(bundle, *expected[bundle])
+        got = stored.get(token)
+        assert got is not None, (
+            f"the gateway holds no descriptor for {token}"
+        )
+        assert got == want, (
+            f"descriptor published for {bundle} does not match the reconciled "
+            f"manifest.\n  expected: {want}\n  published: {got}"
+        )
